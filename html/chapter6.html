@@ -1,0 +1,413 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <base href="./">
+    <title>第 6 章：130B Dense 极致吞吐：多卡并行、通信压制与显存预算</title>
+    <link rel="stylesheet" href="assets/style.css">
+    <link rel="stylesheet" href="assets/highlight.css">
+    <script src="assets/script.js" defer></script>
+    <script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+    <script>
+        window.MathJax = {
+            tex: {
+                inlineMath: [['$', '$']],
+                displayMath: [['$$', '$$']],
+                processEscapes: false,
+                packages: {'[+]': ['noerrors', 'ams']}
+            },
+            options: {
+                ignoreHtmlClass: 'tex2jax_ignore',
+                processHtmlClass: 'tex2jax_process'
+            },
+            loader: {
+                load: ['[tex]/noerrors', '[tex]/ams']
+            }
+        };
+    </script>
+</head>
+<body>
+    <div class="container">
+        <nav id="sidebar" class="sidebar">
+            <div class="sidebar-header">
+                <h3>目录</h3>
+                <button id="sidebar-toggle" class="sidebar-toggle">
+                    <span></span>
+                    <span></span>
+                    <span></span>
+                </button>
+            </div>
+            <div class="sidebar-search">
+                <input type="text" id="sidebar-search-input" placeholder="搜索..." autocomplete="off">
+            </div>
+            <div id="tree-container">
+                <ul class="nav-list"><li class=""><a href="index.html">NVIDIA A100/B200 上基于 vLLM 的 Transformer LLM 极致吞吐优化教程（只看 Throughput）</a></li><li class=""><a href="chapter1.html">第 1 章：目标、指标与评测基线（吞吐优先方法论）</a></li><li class=""><a href="chapter2.html">第 2 章：A100 vs B200 的吞吐敏感点：硬件、拓扑与系统调校</a></li><li class=""><a href="chapter3.html">第 3 章：vLLM 吞吐核心：调度、KV 管理与关键路径</a></li><li class=""><a href="chapter4.html">第 4 章：通用吞吐优化总览：从“能跑”到“吃满”再到“可扩展”</a></li><li class=""><a href="chapter5.html">第 5 章：3B Dense 极致吞吐：单卡上限、KV 主导与批处理艺术</a></li><li class="active"><a href="chapter6.html">第 6 章：130B Dense 极致吞吐：多卡并行、通信压制与显存预算</a></li><li class=""><a href="chapter7.html">第 7 章：MoE 极致吞吐：Qwen3-30B-A3B 与 DeepSeek 671B 的专家并行与路由开销</a></li><li class=""><a href="chapter8.html">第 8 章：基准、监控、排障与成本：让吞吐长期稳定在“顶格”</a></li><li class=""><a href="CLAUDE.html">Untitled</a></li></ul>
+            </div>
+        </nav>
+        
+        <main class="content">
+            <article>
+                <h1 id="6-130b-dense">第 6 章：130B Dense 极致吞吐：多卡并行、通信压制与显存预算</h1>
+<h2 id="1">1. 开篇段落</h2>
+<p>欢迎来到 <strong>130B Dense</strong> 模型的重型战场。如果说 3B 模型是巷战中的冲锋枪，那么 130B 模型（如 Llama-3-70B 扩展版、GLM-130B、Grok-1 等量级）就是必须依靠重型机械化部队协同作战的攻坚火炮。</p>
+<p>在 NVIDIA A100/B200 平台上，130B 模型的一个核心特征是：<strong>单卡显存绝对装不下（FP16）</strong>。这意味着即使是“最小运行单元”也必须是多 GPU 甚至多节点。</p>
+<p>本章的目标极其纯粹：<strong>在必须使用多卡的前提下，如何通过压制通信开销（Communication Overhead）并最大化并行实例数（Data Parallelism），将 tokens/s 推向物理极限。</strong> 我们将颠覆“TP 越大越好”的低延迟思维，转向“TP 越小越好”的吞吐优先思维，并深入探讨 B200 带来的架构性变革。</p>
+<hr />
+<h2 id="2">2. 核心论述</h2>
+<h3 id="21">2.1 资源预算：显存是吞吐的入场券</h3>
+<p>在吞吐优先的景下，显存（HBM）被划分为三个严格的等级：</p>
+<ol>
+<li><strong>不可压缩的固定成本</strong>：模型权重（Weights）。</li>
+<li><strong>吞吐的燃料</strong>：KV Cache。燃料越多，并发（Batch Size）越大，计算核心的掩盖率（Latency Hiding）越好。</li>
+<li><strong>运行时开销</strong>：Activation、Workspace、Temp Buffer。</li>
+</ol>
+<p><strong>130B 模型的显存账本（以 FP16 为例）：</strong></p>
+<ul>
+<li><strong>权重</strong>：<code>130B * 2 Bytes = 260 GB</code>。</li>
+<li><strong>KV Cache</strong>：<code>2 * layers * hidden_dim * seq_len * batch_size * 2 Bytes</code>。对于 130B 模型，hidden_dim 通常很大（如 12288），KV 增长极快。</li>
+</ul>
+<h4 id="a100-vs-b200"><strong>A100 vs B200 的显存博弈</strong></h4>
+<p>让我们看两组典型的硬件配置：</p>
+<ul>
+<li><strong>配置 A</strong>：HGX A100 80GB x 8（总显存 640GB，NVLink 互联）</li>
+<li><strong>配置 B</strong>：HGX B200 192GB x 8（总显存 1536GB，NVLink 互联）</li>
+</ul>
+<p>在 <strong>FP16</strong> 精度下，130B 模型需要 260GB 权重。</p>
+<div class="codehilite"><pre><span></span><code><span class="err">【场景</span><span class="w"> </span><span class="mi">1</span><span class="err">：</span><span class="n">A100</span><span class="w"> </span><span class="n">x</span><span class="w"> </span><span class="mi">8</span><span class="w"> </span><span class="p">(</span><span class="n">FP16</span><span class="p">)</span><span class="err">】</span>
+<span class="err">需要</span><span class="w"> </span><span class="mi">260</span><span class="n">GB</span><span class="w"> </span><span class="err">权重</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="err">至少需要</span><span class="w"> </span><span class="mi">4</span><span class="w"> </span><span class="err">张</span><span class="w"> </span><span class="n">A100</span><span class="w"> </span><span class="p">(</span><span class="mi">4</span><span class="n">x80</span><span class="o">=</span><span class="mi">320</span><span class="n">GB</span><span class="p">)</span><span class="w"> </span><span class="err">才能装下权重并留少量量。</span>
+<span class="err">拓扑选择：</span><span class="n">TP</span><span class="o">=</span><span class="mi">4</span><span class="err">。</span>
+<span class="err">剩余显存：</span><span class="p">(</span><span class="mi">320</span><span class="w"> </span><span class="o">-</span><span class="w"> </span><span class="mi">260</span><span class="p">)</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="mi">4</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="err">每卡仅剩</span><span class="w"> </span><span class="mi">15</span><span class="n">GB</span><span class="w"> </span><span class="err">用于</span><span class="w"> </span><span class="n">KV</span><span class="w"> </span><span class="n">Cache</span><span class="err">。</span>
+<span class="err">结论：</span><span class="n">Batch</span><span class="w"> </span><span class="n">Size</span><span class="w"> </span><span class="err">极受限，吞吐被</span><span class="w"> </span><span class="n">KV</span><span class="w"> </span><span class="err">容量锁死。</span>
+
+<span class="err">【场景</span><span class="w"> </span><span class="mi">2</span><span class="err">：</span><span class="n">B200</span><span class="w"> </span><span class="n">x</span><span class="w"> </span><span class="mi">8</span><span class="w"> </span><span class="p">(</span><span class="n">FP16</span><span class="p">)</span><span class="err">】</span>
+<span class="err">需要</span><span class="w"> </span><span class="mi">260</span><span class="n">GB</span><span class="w"> </span><span class="err">权重</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="err">只需要</span><span class="w"> </span><span class="mi">2</span><span class="w"> </span><span class="err">张</span><span class="w"> </span><span class="n">B200</span><span class="w"> </span><span class="p">(</span><span class="mi">2</span><span class="n">x192</span><span class="o">=</span><span class="mi">384</span><span class="n">GB</span><span class="p">)</span><span class="w"> </span><span class="err">即可轻松装下。</span>
+<span class="err">拓扑选择：</span><span class="n">TP</span><span class="o">=</span><span class="mi">2</span><span class="err">。</span>
+<span class="err">剩余显存：</span><span class="p">(</span><span class="mi">384</span><span class="w"> </span><span class="o">-</span><span class="w"> </span><span class="mi">260</span><span class="p">)</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="mi">2</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="err">每卡剩</span><span class="w"> </span><span class="mi">62</span><span class="n">GB</span><span class="w"> </span><span class="err">用于</span><span class="w"> </span><span class="n">KV</span><span class="w"> </span><span class="n">Cache</span><span class="err">！</span>
+<span class="err">结论：海量</span><span class="w"> </span><span class="n">KV</span><span class="w"> </span><span class="err">空间，可以开启超大</span><span class="w"> </span><span class="n">Batch</span><span class="err">，吞吐起飞。</span>
+</code></pre></div>
+
+<blockquote>
+<p><strong>Rule of Thumb (吞吐第一定律)</strong>：在多卡推理中，<strong>最小化 TP 大小（Minimum Viable TP）</strong>，只要能装下模型并留出 30% 以上显存给 KV，就不要增加 TP。因为 <strong>Data Parallelism (DP) 的吞吐收益永远大于 Tensor Parallelism (TP)</strong>。</p>
+</blockquote>
+<h3 id="22-tp-pp-dp">2.2 并行策略：TP, PP 与 DP 的吞吐优先级</h3>
+<p>在 vLLM 中，我们有三种并行维度。对于吞吐（Throughput）而言，优先级如下：</p>
+<ol>
+<li>
+<p><strong>Data Parallelism (DP)</strong>：<strong>优先级最高</strong>。即启动多个独立的 vLLM 实例（Replicas）。</p>
+<ul>
+<li><em>原理</em>：无通信开。吞吐随实例数线性增加。</li>
+<li><em>目标</em>：在显存允许的情况下，尽可能多地切分 GPU 组，跑多路 DP。</li>
+</ul>
+</li>
+<li>
+<p><strong>Tensor Parallelism (TP)</strong>：<strong>优先级中等（节点内）</strong>。</p>
+<ul>
+<li><em>原理</em>：切分算子，每层通过 NVLink 做 All-Reduce。</li>
+<li><em>代价</em>：通信极为频繁。TP=8 的通信开销远大于 TP=2。</li>
+<li><em>作用</em>：为了让模型能跑在显存里，或者为了利用多卡的聚合 HBM 带宽。</li>
+</ul>
+</li>
+<li>
+<p><strong>Pipeline Parallelism (PP)</strong>：<strong>优先级最低（除非跨节点）</strong>。</p>
+<ul>
+<li><em>原理</em>：层间切分。</li>
+<li><em>代价</em>：流水线气泡（Bubbles）。显存空闲时算力在等待。</li>
+<li><em>作用</em>：当 TP 扩展受限于 PCIe 或网络带宽时，作为最后的手段。</li>
+</ul>
+</li>
+</ol>
+<p><strong>决策矩阵：</strong></p>
+<p>| 硬件环境 | 显存/模型比 | 推荐策略 (吞吐优先) | 理由 |</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">硬件环境</th>
+<th style="text-align: left;">显存/模型比</th>
+<th style="text-align: left;">推荐策略 (吞吐优先)</th>
+<th style="text-align: left;">理由</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>单机 A100</strong></td>
+<td style="text-align: left;">紧缺</td>
+<td style="text-align: left;"><strong>TP=4 或 TP=8</strong></td>
+<td style="text-align: left;">必须用 TP 凑显存。如果 TP=4 能跑且 KV 够，跑 2 路 TP=4 的 DP。</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>单 B200</strong></td>
+<td style="text-align: left;">充裕</td>
+<td style="text-align: left;"><strong>TP=1 或 TP=2</strong></td>
+<td style="text-align: left;">只要单卡/双卡能装下，就疯狂做 DP。TP=2 的 4 个实例吞吐远大于 TP=8 的 1 个实例。</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>多机 A100</strong></td>
+<td style="text-align: left;">紧缺</td>
+<td style="text-align: left;"><strong>TP=8 (机内) + PP=x (跨机)</strong></td>
+<td style="text-align: left;">跨机千万别用 TP，带宽会把吞吐杀到 10% 以下。用 PP 串联机器。</td>
+</tr>
+</tbody>
+</table>
+<h3 id="23-130b">2.3 量化：130B 的吞吐倍增器</h3>
+<p>对于 3B 模型，量化可能只带来 1.5x 提升；但对于 130B，量化是<strong>质变</strong>。</p>
+<ul>
+<li>
+<p><strong>权重压缩 -&gt; 降低 TP 等级</strong>：</p>
+<ul>
+<li>130B FP16 (260GB) -&gt; 必须 TP=4 (A100)。</li>
+<li>130B INT4 (65GB) -&gt; 可以 TP=1 (A100 80GB)！</li>
+<li><strong>结果</strong>：你可以在 8 卡 A100 上跑 <strong>8 个独立的 130B INT4 实例</strong>。吞吐量可能是“1 个 TP=8 FP16 实例”的 <strong>5-6 倍</strong>。</li>
+</ul>
+</li>
+<li>
+<p><strong>KV Cache 压缩</strong>：</p>
+<ul>
+<li>启用 FP8 KV Cache (<code>--kv-cache-dtype fp8</code>) 可以让 Batch Size 翻倍。在 130B 这种 hidden_dim 巨大的模型上，收益极高。</li>
+</ul>
+</li>
+</ul>
+<h3 id="24">2.4 通信压制与物理拓扑</h3>
+<p><strong>All-Reduce 是吞吐的隐形杀手。</strong> 在 TP 模式下，每次前向传播需要进行 <code>Layers * 2</code> 次 All-Reduce。</p>
+<ul>
+<li>
+<p><strong>NUMA 陷阱</strong>：在双路 CPU 服务器上，GPU 0-3 通常绑定 CPU Socket 0，GPU 4-7 绑定 CPU Socket 1。</p>
+<ul>
+<li>如果设置 TP=8，NVLink 负责 GPU 间通信，但 CPU 调度线程需要跨 Socket 访问内存，造成微秒级抖动。</li>
+<li><strong>优化</strong>：如果显存允许，优先跑两组 TP=4，分别绑定 <code>0,1,2,3</code> 和 <code>4,5,6,7</code>。这不仅消除了跨 Socket 流量，还减少了 NCCL 通信环的长度。</li>
+</ul>
+</li>
+<li>
+<p><strong>PCIe 瓶颈</strong>：如果在没有 NVLink 的机器（如某些 PCIe A100 或 4090 集群）跑 130B：</p>
+<ul>
+<li><strong>TP 是禁区</strong>。PCIe 的 P2P 带宽不足以支撑 TP 的高频通信。</li>
+<li><strong>必须用 PP</strong>。或者使用极度量化版本跑单卡。</li>
+</ul>
+</li>
+</ul>
+<hr />
+<h2 id="3">3. 本章小结</h2>
+<ol>
+<li><strong>最小化 TP 原则</strong>：在显存允许（能装下权重 + 30% KV）的前提下，TP 越小，总吞吐（Total System Throughput）越高。</li>
+<li><strong>DP 为王</strong>：通过量化或大显存卡（B200），将计算资源切分为可能多的独立实例（Replicas）。</li>
+<li><strong>量化即架构</strong>：在 130B 级别，INT4/FP8 不仅是加速，更是改变并行架构（从 TP 转 DP）的关键。</li>
+<li><strong>显存水位线</strong>：始终保留 20-30% 显存给 KV Cache，否则计算单元将因 Batch Size 过小而饥饿。</li>
+<li><strong>跨机用 PP</strong>：多机扩展 130B 时，节点间必须用 Pipeline Parallel，严禁跨节点 Tensor Parallel。</li>
+</ol>
+<hr />
+<h2 id="4">4. 练习题</h2>
+<h3 id="_1">基础题（熟悉材料）</h3>
+<ol>
+<li>
+<p><strong>显存填空</strong>：一个 130B 参数的模型，量化为 <strong>W8A16</strong> (权重 8-bit，激活 16-bit)。在 4 张 A100-80GB 上运行。</p>
+<ul>
+<li>权重总大小约为多少 GB？</li>
+<li>如果设置 TP=4，每张卡权重占用多少？</li>
+<li>每张卡剩余多少显存给 KV Cache 和 Buffer？</li>
+<li><details markdown="1"><summary>Hint</summary>130B * 1 Byte = ?</details></li>
+</ul>
+</li>
+<li>
+<p><strong>拓扑计算</strong>：你有 8 张 B200 (192GB)。目标是部署 130B FP16 模型（权重 260GB）。</p>
+<ul>
+<li><strong>方案 A</strong>：1 个实例，TP=8。</li>
+<li><strong>方案 B</strong>：2 个实，每个 TP=4。</li>
+<li><strong>方案 C</strong>：4 个实例，每个 TP=2。</li>
+<li>请计算每个方案中，单卡剩余给 KV 的显存大小，并判断哪个方案理论吞吐最高。</li>
+</ul>
+</li>
+<li>
+<p><strong>通信估算</strong>：130B 模型约有 80 层 Transformer Layer。每层 Attention 和 FFN 各做一次 All-Reduce（简化模型）。</p>
+<ul>
+<li>在 TP=8 模式下，生成 1 个 token 需要多少次 All-Reduce？</li>
+<li>如果网络延迟（Latency）是 10us，光通信延迟带来的<strong>最小</strong>时间开销是多少？</li>
+</ul>
+</li>
+</ol>
+<details>
+<summary>点击展开答案</summary>
+<ol>
+<li>
+<p><strong>答案</strong>：</p>
+<ul>
+<li>权重总大小：130 * 10^9 * 1 Byte ≈ <strong>130 GB</strong>。</li>
+<li>TP=4 每卡权重：130 / 4 = <strong>32.5 GB</strong>。</li>
+<li>每卡剩余：80 - 32.5 = <strong>47.5 GB</strong>。</li>
+<li><em>点评</em>：这是非常健康的显存配比，KV 空间充裕。</li>
+</ul>
+</li>
+<li>
+<p><strong>答案</strong>：</p>
+<ul>
+<li><strong>方案 A (TP=8)</strong>：总显存 1536GB。权重 260GB。每卡分摊 32.5GB。每卡剩 159.5GB。KV 极其充裕，但通信开销最大。</li>
+<li><strong>方案 B (2x TP=4)</strong>每组显存 768GB。每卡分摊 65GB。每卡剩 127GB。</li>
+<li><strong>方案 C (4x TP=2)</strong>：每组显存 384GB。每卡分摊 130GB。每卡剩 62GB。</li>
+<li><strong>吞吐判定</strong>：<strong>方案 C 最高</strong>。</li>
+<li><em>理由</em>：虽然方案 A/B 的 KV 空间更多，但 62GB 的 KV 空间对于 B200 的算力已经足够支撑很大的 Batch Size（例如 BS=128+）。在 KV 不成为瓶颈的前提下，<strong>实例数越多（DP），总吞吐越高</strong>，因为 TP=2 的通信开销远小于 TP=8。</li>
+</ul>
+</li>
+<li>
+<p><strong>答案</strong>：</p>
+<ul>
+<li>通常每层 Forward 需要 2 次 All-Reduce（Attn 输出 + FFN 输出），Backward 也是 2 次（但在推理只需 Forward）。</li>
+<li>次数：80 层 * 2 = <strong>160 次 All-Reduce / token</strong>。</li>
+<li>延迟开销：160 * 10us = 1600us = <strong>1.6ms</strong>。</li>
+<li><em>点评</em>：这只是纯延迟，还没算传输数据的时间。对于 tokens/s 来说，这 1.6ms 是无法消除的硬开销。如果有 8 张卡，这 1.6ms 是所有卡都要等的。</li>
+</ul>
+</li>
+</ol>
+</details>
+<h3 id="_2">挑战题（深入思考）</h3>
+<ol start="4">
+<li>
+<p><strong>跨节点陷阱</strong>：你需要在两台机器（每台 8x A100）上运行一个超大模型，必须用到 16 卡。</p>
+<ul>
+<li><strong>策略 X</strong>：TP=16（跨机 NVLink/IB）。</li>
+<li><strong>策略 Y</strong>：TP=8（机内）+ PP=2（跨机）。</li>
+<li>请定量分析为什么策略 Y 的吞吐远高于策略 X？（提示：考虑带宽差异，NVLink ~600GB/s vs IB ~50GB/s）。</li>
+</ul>
+</li>
+<li>
+<p><strong>Prefill 的 OOM</strong>：在 130B 模型 TP=4 运行时，Decode 阶段显存很稳，但在处理超长 Prompt（比如 8k tokens）的 Prefill 阶段突然 OOM。</p>
+<ul>
+<li>为什么 Prefill 比 Decode 更容易爆显存（除了 KV Cache 增加外）？</li>
+<li>vLLM 的哪个参数可以限制这种行为以保护吞吐稳定性？</li>
+</ul>
+</li>
+<li>
+<p><strong>B200 FP8 极限</strong>：B200 支持原生 FP8 计算。如果你将 130B 模型转化为 FP8 权重 + FP8 KV Cache。</p>
+<ul>
+<li>单卡 B200 (192GB) 能否跑通 130B Dense？</li>
+<li>如果能，此时限制吞吐的瓶颈最可能是 Compute Bound 还是 Memory Bound？</li>
+</ul>
+</li>
+<li>
+<p><strong>Straggler (慢节点) 效应</strong>：在 TP=8 模式下，如果 GPU 0-6 的利用率为 90%，但 GPU 7 的利用率只有 90% 且时钟频率低了 200MHz。</p>
+<ul>
+<li>这对整体 tokens/s 的影响是线性的（降低 1/8）还是木桶效应（由最慢的决定）？</li>
+<li>如何通过 vLLM 日志或 metrics 快速定位这个问题？</li>
+</ul>
+</li>
+</ol>
+<details>
+<summary>点击展开答案</summary>
+<ol start="4">
+<li>
+<p><strong>答案</strong>：</p>
+<ul>
+<li><strong>带宽鸿沟</strong>：机内 NVLink 带宽 (600GB/s) 是机间 IB HDR/NDR (50-100GB/s) 的 <strong>6-12 倍</strong>。</li>
+<li><strong>TP 特性</strong>：TP 的每次 All-Reduce 都要传输大量数据（Batch_size * Hidden_dim）。且是<strong>同步阻塞</strong>的。</li>
+<li><strong>策略 X</strong>：跨机 TP 会导致所有计算卡在每次 Layer 传输时，都要等待慢速的 IB 网络。计算单元大部分时间在空转（Stall）。</li>
+<li><strong>策略 Y</strong>：TP=8 都在机内高速完成。跨机走 PP，PP 只在切分点传输数据（点对点），且通信量远小于 All-Reduce。</li>
+<li><strong>结论</strong>：策略 Y 获胜。</li>
+</ul>
+</li>
+<li>
+<p><strong>答案</strong>：</p>
+<ul>
+<li><strong>原</strong>：Prefill 阶段需要计算 Attention Matrix，其临时 Activation 大小与 <code>Sequence Length ^ 2</code> 成正比（如果不使用 FlashAttention 优化）或线性增长（FlashAttn）。但在 130B 这种大模型下，中间产生的 Activation Buffer（logits, intermediate states）在长序列下依然巨大。</li>
+<li><strong>参数</strong>：<code>--max-num-batched-tokens</code> 或 <code>--max-model-len</code>。限制每次 Prefill 处理的 token 总量，强制进行 Chunked Prefill，防止瞬间 Activation 撑爆显存。</li>
+</ul>
+</li>
+<li>
+<p><strong>答案</strong>：</p>
+<ul>
+<li><strong>能否跑通</strong>：130B FP8 权重 ≈ 130GB。KV Cache FP8 也会占用空间。B200 有 192GB。剩余 ~60GB 给 KV 和 Buffer。<strong>完全可以单卡跑通</strong>。</li>
+<li><strong>瓶颈</strong>：<strong>Compute Bound (算力受限)</strong>。<ul>
+<li>FP8 下 HBM 带宽压力减半，且 B200 HBM 带宽极高（8TB/s）。</li>
+<li>但单卡要完成 130B 参数的计算，虽然 FP8 算力强，但计算量依然庞大。此时显存充足，Batch 可以开很大，主要瓶颈在于 Tensor Core 算不过来。</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>
+<p><strong>答案</strong>：</p>
+<ul>
+<li><strong>影响</strong>：<strong>木桶效应（由最慢的决定）</strong>。</li>
+<li><strong>原因</strong>：TP 是同步并行的。每层的 All-Reduce 必须等所有卡到达 Barrier。GPU 7 慢，其他 7 张卡就得等它。整个系统的吞吐取决于最慢的那张卡。</li>
+<li><strong>定位</strong>：查看 vLLM 的 <code>gpu_cache_usage_perc</code> 通常看不出来。需要用 <code>nvidia-smi dmon</code> 监控所有卡的功率和利用率。正常情况下 TP 所有卡应该是整齐划一的。如果 GPU 7 长期高负载而其他卡有周期性低负载（在等它），或者 GPU 7 频率/功率显著低，就是凶手。</li>
+</ul>
+</li>
+</ol>
+</details>
+<hr />
+<h2 id="5-gotchas">5. 常见陷阱与错误 (Gotchas)</h2>
+<h3 id="51-90">5.1 "显存利用率 90%" 的误读</h3>
+<ul>
+<li><strong>现象</strong>：你设置 <code>gpu_memory_utilization=0.9</code>，但 <code>nvidia-smi</code> 显示显存没吃满，或者吞吐上不去。</li>
+<li><strong>陷阱</strong>：在多卡 TP 模式下，vLLM 会预分配显存。但如果你的 <strong>Batch Size 被 Scheduler 限制了</strong>（例如 <code>max_num_seqs</code> 设得太小），即使显存预分配了，实际有效的计算并发度也很低。</li>
+<li><strong>修复</strong>：在 130B 模型上，显存不再是唯一瓶颈，<strong>计算并发度</strong>往往是瓶颈。确保 <code>max_num_seqs</code> 足够大（如 256 或 512），逼迫 Scheduler 填满空闲的显存槽位。</li>
+</ul>
+<h3 id="52-tp8">5.2 盲目上 TP=8</h3>
+<ul>
+<li><strong>现象</strong>：在 8 卡 A100 上跑 130B，直接无脑 TP=8。</li>
+<li><strong>错误</strong>：如前所述，如果做了量化（Int8/Int4），模型变小了。此时 TP=8 浪费了大量的通信带宽，且无法利用 Data Parallelism。</li>
+<li><strong>修正</strong>：<strong>总是先计算权重大小</strong>。如果量化后能装入 2 卡或 4 卡，请务必切分为多个实例（如 2 个 TP=4 实例）。</li>
+</ul>
+<h3 id="53-nccl-p2p-level">5.3 忽略 NCCL P2P Level</h3>
+<ul>
+<li><strong>现象</strong>：多卡启动慢，且推理速度极慢，日志出现 "NCCL WARN: Uses socket/PCIe instead of NVLink"。</li>
+<li><strong>原因</strong>：IOMMU 设置、ACS 开启或者虚拟化环境导致 NVLink P2P 被禁用。</li>
+<li><strong>排查</strong>：运行 <code>nvidia-smi topo -m</code>。确认卡之间是 <code>NV</code> 或 <code>NV12</code> 等字。如果是 <code>PIX</code> 或 <code>PHB</code>，且你用的是 SXM/NVLink 机器，说明系统配置有误，TP 性能会极其低下。</li>
+</ul>
+<h3 id="54-cpu-gpu">5.4 CPU 瓶颈导致的 "GPU 偷懒"</h3>
+<ul>
+<li><strong>现象</strong>：GPU 利用率波动大，平均只有 50%，但显存和队列都够。</li>
+<li><strong>原因</strong>：130B 模型的 TP 同步需要 CPU 参与协调（launch kernels）。如果 Python 进程（vLLM）被挤在一个繁忙的 CPU 核上，或者 CPU 主频低，<strong>发令枪慢了</strong>，运动员（GPU）自然就跑不快。</li>
+<li><strong>修复</strong>：检查 <code>top</code>。确保 vLLM 进程有独立的 CPU 核心（使用 <code>numactl</code> 绑核）。避免在同一台机器上运行高 CPU 负载的数据预处理任务。</li>
+</ul>
+<hr />
+<h2 id="6-recipes">6. 极致吞吐配置清单 (Recipes)</h2>
+<h3 id="aa100-80gb-x-8">配方 A：A100-80GB x 8 (极致吞吐版)</h3>
+<ul>
+<li><strong>模型</strong>：Llama-3-70B (或类似 130B 量级)</li>
+<li><strong>量化</strong>：<strong>AWQ INT4</strong> (关键！将权重压到 ~40GB 左右)</li>
+<li><strong>拓扑</strong>：<strong>4 个实例，每个 TP=2</strong> (DP 优先策略)</li>
+<li><strong>命令</strong>：</li>
+</ul>
+<div class="codehilite"><pre><span></span><code><span class="c1"># 启动第1个实例 (GPU 0,1)</span>
+<span class="nv">CUDA_VISIBLE_DEVICES</span><span class="o">=</span><span class="m">0</span>,1<span class="w"> </span>python<span class="w"> </span>-m<span class="w"> </span>vllm.entrypoints.api_server<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--model<span class="w"> </span>&lt;model_path&gt;<span class="w"> </span>--quantization<span class="w"> </span>awq<span class="w"> </span>--tensor-parallel-size<span class="w"> </span><span class="m">2</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--port<span class="w"> </span><span class="m">8000</span><span class="w"> </span>--max-num-seqs<span class="w"> </span><span class="m">256</span><span class="w"> </span><span class="p">&amp;</span>
+
+<span class="c1"># 启动第2个实例 (GPU 2,3)</span>
+<span class="nv">CUDA_VISIBLE_DEVICES</span><span class="o">=</span><span class="m">2</span>,3<span class="w"> </span>python<span class="w"> </span>-m<span class="w"> </span>vllm.entrypoints.api_server<span class="w"> </span>...<span class="w"> </span>--port<span class="w"> </span><span class="m">8001</span><span class="w"> </span><span class="p">&amp;</span>
+
+<span class="c1"># ...以此类推启动4个实例</span>
+</code></pre></div>
+
+<ul>
+<li><strong>说明</strong>：通过 INT4 量化，我们将庞然大物缩小，从而利用 TP=2 的低通信优势，并并行跑 4 个实例，吞吐量将碾压单个 TP=8 FP16 实例。</li>
+</ul>
+<h3 id="bb200-192gb-x-8">配方 B：B200-192GB x 8 (核动力版)</h3>
+<ul>
+<li><strong>模型</strong>：130B Dense FP16 (不量化)</li>
+<li><strong>拓扑</strong>：<strong>4 个实例，每个 TP=2</strong></li>
+<li><strong>配置重点</strong>：<ul>
+<li>B200 单卡 192GB，2 卡 384GB。权重 260GB。</li>
+<li>剩 124GB 给 KV。足够跑大 Batch。</li>
+</ul>
+</li>
+<li><strong>命令</strong>：</li>
+</ul>
+<div class="codehilite"><pre><span></span><code><span class="c1"># 必须启用 FP8 KV Cache 以进一步压榨 B200 性能</span>
+<span class="nv">CUDA_VISIBLE_DEVICES</span><span class="o">=</span><span class="m">0</span>,1<span class="w"> </span>python<span class="w"> </span>-m<span class="w"> </span>vllm.entrypoints.api_server<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--model<span class="w"> </span>&lt;model_path&gt;<span class="w"> </span>--tensor-parallel-size<span class="w"> </span><span class="m">2</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--kv-cache-dtype<span class="w"> </span>fp8<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--max-model-len<span class="w"> </span><span class="m">8192</span><span class="w"> </span>--max-num-seqs<span class="w"> </span><span class="m">512</span>
+</code></pre></div>
+
+<h3 id="c-a100">配方 C：跨节点 A100 (无路可退版)</h3>
+<ul>
+<li><strong>场景</strong>：必须跑 130B FP16，单机只有 4 张卡，必须用两台机器。</li>
+<li><strong>拓扑</strong>：TP=4 (机内) + PP=2 (跨机)</li>
+<li><strong>Ray 配置</strong>：需要通过 Ray Cluster 启动。</li>
+<li><strong>注意</strong>：在 vLLM 中配置 PP 需要小心 <code>pipeline_parallel_size</code> 参数，并确保 Global Batch Size 足够大以掩盖 Pipeline Bubble。</li>
+</ul>
+            </article>
+            
+            <nav class="page-nav"><a href="chapter5.html" class="nav-link prev">← 第 5 章：3B Dense 极致吞吐：单卡上限、KV 主导与批处理艺术</a><a href="chapter7.html" class="nav-link next">第 7 章：MoE 极致吞吐：Qwen3-30B-A3B 与 DeepSeek 671B 的专家并行与路由开销 →</a></nav>
+        </main>
+    </div>
+</body>
+</html>

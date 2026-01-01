@@ -1,0 +1,387 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <base href="./">
+    <title>第 7 章：MoE 极致吞吐：Qwen3-30B-A3B 与 DeepSeek 671B 的专家并行与路由开销</title>
+    <link rel="stylesheet" href="assets/style.css">
+    <link rel="stylesheet" href="assets/highlight.css">
+    <script src="assets/script.js" defer></script>
+    <script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+    <script>
+        window.MathJax = {
+            tex: {
+                inlineMath: [['$', '$']],
+                displayMath: [['$$', '$$']],
+                processEscapes: false,
+                packages: {'[+]': ['noerrors', 'ams']}
+            },
+            options: {
+                ignoreHtmlClass: 'tex2jax_ignore',
+                processHtmlClass: 'tex2jax_process'
+            },
+            loader: {
+                load: ['[tex]/noerrors', '[tex]/ams']
+            }
+        };
+    </script>
+</head>
+<body>
+    <div class="container">
+        <nav id="sidebar" class="sidebar">
+            <div class="sidebar-header">
+                <h3>目录</h3>
+                <button id="sidebar-toggle" class="sidebar-toggle">
+                    <span></span>
+                    <span></span>
+                    <span></span>
+                </button>
+            </div>
+            <div class="sidebar-search">
+                <input type="text" id="sidebar-search-input" placeholder="搜索..." autocomplete="off">
+            </div>
+            <div id="tree-container">
+                <ul class="nav-list"><li class=""><a href="index.html">NVIDIA A100/B200 上基于 vLLM 的 Transformer LLM 极致吞吐优化教程（只看 Throughput）</a></li><li class=""><a href="chapter1.html">第 1 章：目标、指标与评测基线（吞吐优先方法论）</a></li><li class=""><a href="chapter2.html">第 2 章：A100 vs B200 的吞吐敏感点：硬件、拓扑与系统调校</a></li><li class=""><a href="chapter3.html">第 3 章：vLLM 吞吐核心：调度、KV 管理与关键路径</a></li><li class=""><a href="chapter4.html">第 4 章：通用吞吐优化总览：从“能跑”到“吃满”再到“可扩展”</a></li><li class=""><a href="chapter5.html">第 5 章：3B Dense 极致吞吐：单卡上限、KV 主导与批处理艺术</a></li><li class=""><a href="chapter6.html">第 6 章：130B Dense 极致吞吐：多卡并行、通信压制与显存预算</a></li><li class="active"><a href="chapter7.html">第 7 章：MoE 极致吞吐：Qwen3-30B-A3B 与 DeepSeek 671B 的专家并行与路由开销</a></li><li class=""><a href="chapter8.html">第 8 章：基准、监控、排障与成本：让吞吐长期稳定在“顶格”</a></li><li class=""><a href="CLAUDE.html">Untitled</a></li></ul>
+            </div>
+        </nav>
+        
+        <main class="content">
+            <article>
+                <h1 id="7-moe-qwen3-30b-a3b-deepseek-671b">第 7 章：MoE 极致吞吐：Qwen3-30B-A3B 与 DeepSeek 671B 的专家并行与路由开销</h1>
+<h2 id="1-moe">1. 开篇：MoE 的“稀疏计算，稠密通信”悖论</h2>
+<p>在 Dense（稠密）模型的优化中，我们习惯了将“显存带宽”或“Tensor Core 算力”视为瓶颈。然而，<strong>Mixture-of-Experts (MoE)</strong> 引入了一个致命的第三维度：<strong>动态路由通信（Dynamic Routing Communication）</strong>。</p>
+<p>MoE 的核心承诺是：<strong>用极少的激活参数（Active Params）实现极大的总参数量（Total Params）带来的模型容量</strong>。这创造了一个极端的吞吐优化场景：</p>
+<ul>
+<li><strong>计算极其稀疏</strong>：单次前向传播的计算量很小（例如 Qwen3-30B-A3B 仅相当于 2.4B Dense 模型）。</li>
+<li><strong>显存极其沉重</strong>：权重占用却极巨大（30B 或 671B 级别），强迫你使用多卡甚至多机。</li>
+<li><strong>通信极其频繁</strong>：Token 需要在不同的 GPU 之间“飞来飞去”（Dispatch &amp; Combine）。</li>
+</ul>
+<p><strong>本章的核心冲突</strong>：
+在“只看吞吐”的前提下，<strong>通信延迟（Latency）本身并不重要</strong>，重要的是<strong>通信是否阻塞了计算流水线</strong>。我们的目标是通过极致的 <strong>Batch Size</strong> 和 <strong>正确的拓扑策略</strong>，将 All-to-All 通信彻底掩盖（Overlap）在计算之后，或者将其消除在单机内部。</p>
+<hr />
+<h2 id="71-moe-router-dispatch-expert-combine">7.1 MoE 推理的吞吐分解：Router → Dispatch → Expert → Combine</h2>
+<p>要优化 MoE，必须透视数据在 vLLM 内部的流动。MoE 层不仅仅是矩阵乘法，它是一个复杂的分布式系统。</p>
+<p><strong>MoE 层的逻辑流程（ASCII 吞吐视角）：</strong></p>
+<div class="codehilite"><pre><span></span><code>[ Input Batch: 1000 Seqs, Total 50,000 Tokens ]
+        |
+        v
+[ 1. Gating/Router ] (CPU/GPU)
+        |  --&gt; 计算每个 Token 去往 Top-K 个专家 (K=1, 2, or more)
+        |  --&gt; 此步骤计量小，但决定了数据分布的偏斜度 (Skewness)
+        |
+[ 2. All-to-All Dispatch ] (通信瓶颈 A)
+        |  --&gt; *关键点*：Token 被打散重组。
+        |  --&gt; 如果跨机 (IB/RoCE)：带宽 ~25-50 GB/s -&gt; 极慢，阻塞流水线。
+        |  --&gt; 如果单机 (NVLink)：带宽 ~600-900 GB/s -&gt; 极快，可被掩盖。
+        |
++-------+-------+-------+-------+
+| GPU 0 | GPU 1 | GPU 2 | GPU 3 |  &lt;-- Expert Parallel (EP)
+| Exp 1 | Exp 3 | Exp 5 | Exp 7 |
+| Exp 2 | Exp 4 | Exp 6 | Exp 8 |
++-------+-------+-------+-------+
+        |
+[ 3. Expert Computation ] (计算瓶颈)
+        |  --&gt; 真正的矩阵乘法 (GEMM)。
+        |  --&gt; 只有这部分能吃到 Tensor Cores。
+        |  --&gt; 风险：负载不均 (Stragglers)。GPU 0 忙死，GPU 3 闲死。
+        |
+[ 4. All-to-All Combine ] (通信瓶颈 B)
+        |  --&gt; 结果汇聚回原始 Token 顺序。
+        |
+[ Output Tokens ]
+</code></pre></div>
+
+<p><strong>吞吐优化的第一性原理</strong>：</p>
+<ol>
+<li><strong>消除跨机 Dispatch</strong>：尽量让 All-to-All 发在 NVLink 域内。</li>
+<li><strong>暴力堆 Batch</strong>：利用大数定律解决专家负载不均。</li>
+<li><strong>计算通信重叠</strong>：vLLM 需要足够的 Token 数量来并行发射通信和计算 Kernel。</li>
+</ol>
+<hr />
+<h2 id="72-30b-3b-qwen3-30b-a3b">7.2 “30B 总参 / 3B 激活”的评测口径：Qwen3-30B-A3B</h2>
+<p><strong>Qwen3-30B-A3B</strong> 是一个典型的“中小 MoE”。</p>
+<ul>
+<li><strong>特征</strong>：总参 ~30B，激活 ~2.4B。</li>
+<li><strong>错觉</strong>：很多人用跑 30B Dense 的配置（TP=2 或 TP=4）去跑它，结果发现 tokens/s 惨不忍睹。</li>
+</ul>
+<p><strong>吞吐画像分析</strong>：</p>
+<ul>
+<li>它的计算量（FLOPs）极低，相当于一个 3B 小模型。</li>
+<li>它的权重（Memory）很大，BF16 下需要 ~60GB。</li>
+</ul>
+<p><strong>A100-80G 上的尴尬</strong>：</p>
+<ul>
+<li><strong>显存</strong>：60GB 权重 + KV Cache + 激活。80GB 显存几乎被权重吃光，留给 KV Cache 的空间极小，无法支持大 Batch（prefill 阶段立刻 OOM）。</li>
+<li><strong>算力</strong>：A100 的算力对于 2.4B 的计算量来说是过剩的。</li>
+</ul>
+<p><strong>极致吞吐解法：Quantization is All You Need</strong></p>
+<blockquote>
+<p><strong>Rule of Thumb</strong>：对于 A100 上跑 Qwen3-30B MoE，<strong>W4A16 (INT4 权重)</strong> 或 <strong>W8A16 (INT8 权重)</strong> 是吞吐的救星。</p>
+</blockquote>
+<ul>
+<li><strong>为什么要量化？</strong> 不是为了计算更快（A100 INT4 核心加速有限），而是为了<strong>省显存给 KV Cache</strong>。<ul>
+<li>W4A16 权重降至 ~16GB。</li>
+<li>A100-80G 剩余 ~60GB 给 KV Cache。</li>
+<li>你可以把 Batch Size 拉到极高（例如 256+），并发数拉满。</li>
+<li><strong>结果</strong>：单卡吞吐量直接起飞，且无需任何 TP/EP 通信。</li>
+</ul>
+</li>
+</ul>
+<hr />
+<h2 id="73-deepseek-671b">7.3 DeepSeek 671B：巨兽的解剖</h2>
+<p><strong>DeepSeek-V3/R1 (671B)</strong> 是目前开源界 MoE 的巅峰。</p>
+<ul>
+<li><strong>特征</strong>：总参 671B，激活 37B (含 MLA 优化)。</li>
+<li><strong>显存需求</strong>：即使是 FP8 权重，也需要 ~640GB+。加上 KV Cache 和中间状态，<strong>1TB 显存</strong>是起步线。</li>
+</ul>
+<p><strong>并行策略的生死抉择</strong>：</p>
+<p>在 vLLM 中，我们有三种切分方式，对吞吐影响截然不同：</p>
+<ol>
+<li>
+<p><strong>Expert Parallel (EP)</strong>：</p>
+<ul>
+<li>专家分布在不同卡。Token 需要跨卡移动。</li>
+<li><strong>吞吐影响</strong>：对宽极度敏感。<strong>严禁跨机 EP</strong>（除非你有 H100/B200 NVL72 这种机架级 Switch）。在普通 IB 网络上跨机 EP 会导致 tokens/s 暴跌 80%。</li>
+</ul>
+</li>
+<li>
+<p><strong>Tensor Parallel (TP)</strong>：</p>
+<ul>
+<li>切分每个专家内部的矩阵。</li>
+<li><strong>吞吐影响</strong>：通信极为频繁（每层都有 All-Reduce），但每次通信量较小。适合节点内（NVLink）。</li>
+</ul>
+</li>
+<li>
+<p><strong>Pipeline Parallel (PP)</strong>：</p>
+<ul>
+<li>层切分。0-10 层在 Node 1，11-20 层在 Node 2。</li>
+<li><strong>吞吐影响</strong>：通信最少（只在切分点传输 Point-to-Point）。虽然有“气泡（Bubble）”，但在<strong>无限 Batch、只看吞吐</strong>的离线场景下，气泡占比可以被压缩到忽略不计。</li>
+</ul>
+</li>
+</ol>
+<hr />
+<h2 id="74-a100-vs-b200">7.4 拓扑感知：A100 vs B200 的架构差异</h2>
+<p>你的硬件拓扑直接决定了 <code>config.json</code> 怎么写。</p>
+<h3 id="anvidia-b200-hgx-nvl72">场景 A：NVIDIA B200 (HGX / NVL72)</h3>
+<ul>
+<li><strong>特点</strong>：拥有海量显存（192GB/卡）和变态带宽（NVLink 5.0 / NVL72 铜互连）。</li>
+<li><strong>B200 吞吐打法</strong>：<strong>暴力 TP/EP</strong>。<ul>
+<li>于带宽过剩，你可以直接把 8 卡甚至更多卡视为一个巨型 GPU。</li>
+<li>推荐：<code>TP=8</code> 或 <code>TP=4, EP=2</code>。</li>
+<li><strong>FP8</strong>：B200 原生支持 FP8 计算，务必开启。这能让计算吞吐翻倍。</li>
+</ul>
+</li>
+</ul>
+<h3 id="bnvidia-a100-80g-x-8-ib">场景 B：NVIDIA A100 (80G x 8, 两台机器通过 IB 相连)</h3>
+<ul>
+<li><strong>特点</strong>：单机内 NVLink 快 (600GB/s)，跨机 IB 慢 (50GB/s)。</li>
+<li><strong>A100 吞吐打法</strong>：<strong>分层治理</strong>。<ul>
+<li><strong>原则</strong>：所有的 All-to-All (MoE Dispatch) 和 All-Reduce (TP) 必须锁在单机 NVLink 内部。</li>
+<li><strong>跨机</strong>：只能走 Pipeline Parallel (PP)。</li>
+<li><strong>DeepSeek 671B 推荐配置</strong>：<code>TP=8</code> (单机内) + <code>PP=2</code> (跨机)。<ul>
+<li>机器 A 跑前 30 层，机器 B 跑后 31 层。</li>
+<li>这样没有任何 MoE 路由流量经过 IB 网卡。</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+<hr />
+<h2 id="75-straggler-batch-size">7.5 负载均衡与 Straggler 问题：Batch Size 是解药</h2>
+<p>在 Dense 模型中，batch size 变大主要为了掩盖内存访问延迟。在 MoE 中，batch size 变大是为了<strong>统计学上的负载均衡</strong>。</p>
+<p><strong>问题</strong>：假设 prompt 是关于“写 Python 代码”。Router 可能会把 80% 的 token 发给“编程专家”，导致该专家所在的 GPU 爆满，而“文学专家”所在的 GPU 围观。整个推理速度取决于最慢的那个 GPU。</p>
+<p><strong>解法</strong>：</p>
+<ol>
+<li><strong>增加 <code>max_num_seqs</code></strong>：这是 vLLM 中最重要的 MoE 吞吐参数。</li>
+<li><strong>混合数据源</strong>（生产环境技巧）：在推理服务入口，尽量将不同类型的请求（代码、聊天、数学）混合在一个 Batch 里。</li>
+<li><strong>vLLM 调度器</strong>：vLLM 的 Continuous Batching 会自动填补空隙。如果你的队列足够深（Queue Depth &gt; 1000），vLLM 就能凑出一个完美均衡的 Batch。</li>
+</ol>
+<blockquote>
+<p><strong>Rule of Thumb</strong>：跑 MoE 时，如果你发现 GPU 利用率波动大（锯齿状），说明 Batch Size 不够大，或者 <code>max_num_seqs</code> 被显存限制住了。</p>
+</blockquote>
+<hr />
+<h2 id="76-qwen3-30b-a3b">7.6 实战配方：Qwen3-30B-A3B</h2>
+<h3 id="1a100-80g-x-8-">方案 1：A100-80G x 8 (极致吞吐版 - 推荐)</h3>
+<p>我们放弃 TP，采用 <strong>Data Parallel (DP)</strong>，即每张卡一个独立实例。</p>
+<ul>
+<li><strong>模型准备</strong>：使用 AutoGPTQ 或 AWQ 将模型量化为 <strong>INT4</strong> (W4A16)。</li>
+<li><strong>启动方式</strong>：启动 8 个 vLLM server 进程，分别绑定卡 0-7。</li>
+<li><strong>vLLM 参数</strong>：</li>
+</ul>
+<div class="codehilite"><pre><span></span><code><span class="c1"># 关键参数示例</span>
+--model<span class="w"> </span>/path/to/qwen-30b-int4
+--gpu-memory-utilization<span class="w"> </span><span class="m">0</span>.95<span class="w">  </span><span class="c1"># 量化后显存充裕，给 KV</span>
+--max-model-len<span class="w"> </span><span class="m">32768</span><span class="w">          </span><span class="c1"># 支持长文</span>
+--max-num-seqs<span class="w"> </span><span class="m">256</span><span class="w">             </span><span class="c1"># 拉高并发</span>
+--enforce-eager<span class="w">                </span><span class="c1"># MoE 有时 eager mode 调度更灵活，需实测 cuda graph</span>
+</code></pre></div>
+
+<ul>
+<li><strong>预期效果</strong>：8 张卡吞吐量完全线性叠加。无通信开销。</li>
+</ul>
+<h3 id="2b200-x-8-fp8">方案 2：B200 x 8 (原生 FP8 版)</h3>
+<p>B200 显存够大，不需要 INT4 量化。</p>
+<ul>
+<li><strong>模型</strong>：FP8 权重。</li>
+<li><strong>拓扑</strong>：依然推荐 <strong>Data Parallel</strong> (每卡一个实例)。</li>
+<li><strong>理由</strong>：3B 的激活计算量太小了，TP 的 kernel launch overhead 和通信 overhead 占比太高。除非单条请求 latency 要求极高，否则不要切分。</li>
+</ul>
+<hr />
+<h2 id="77-deepseek-671b">7.7 实战配方：DeepSeek 671B</h2>
+<h3 id="1-a100-2-nodes-x-8-gpus">方案 1：双机 A100 (2 Nodes x 8 GPUs)</h3>
+<p>必须使用 <strong>Pipeline Parallel</strong> 跨机。</p>
+<ul>
+<li><strong>模型</strong>：DeepSeek-V3-FP8 (A100 上作为 W8A16 运行)。</li>
+<li><strong>ray 启动配置</strong>：</li>
+</ul>
+<div class="codehilite"><pre><span></span><code><span class="c1"># 在 Head 节点运行</span>
+vllm<span class="w"> </span>serve<span class="w"> </span>/path/to/deepseek-671b<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--tensor-parallel-size<span class="w"> </span><span class="m">8</span><span class="w"> </span><span class="se">\ </span><span class="w">  </span><span class="c1"># 单机内 8 卡 TP</span>
+<span class="w">  </span>--pipeline-parallel-size<span class="w"> </span><span class="m">2</span><span class="w"> </span><span class="se">\ </span><span class="c1"># 跨机 2 组 PP</span>
+<span class="w">  </span>--gpu-memory-utilization<span class="w"> </span><span class="m">0</span>.90<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--max-num-seqs<span class="w"> </span><span class="m">512</span><span class="w"> </span><span class="se">\ </span><span class="w">        </span><span class="c1"># 需极大并发来填补 PP 气泡</span>
+<span class="w">  </span>--trust-remote-code
+</code></pre></div>
+
+<ul>
+<li><strong>注意</strong>：A100 不支持硬件 FP8 计算，vLLM 会加载 FP8 权重但解压成 BF16 计算。这会增加 Tensor Core 压力，但解决了显存容量问题。</li>
+</ul>
+<h3 id="2-b200-8x-hgx-b200">方案 2：单机 B200 (8x HGX B200)</h3>
+<ul>
+<li><strong>模型</strong>：DeepSeek-V3-FP8。</li>
+<li><strong>vLLM 参数</strong>：</li>
+</ul>
+<div class="codehilite"><pre><span></span><code><span class="c1"># 单机直接吞掉</span>
+vllm<span class="w"> </span>serve<span class="w"> </span>/path/to/deepseek-671b<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--tensor-parallel-size<span class="w"> </span><span class="m">8</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--pipeline-parallel-size<span class="w"> </span><span class="m">1</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--quantization<span class="w"> </span>fp8<span class="w"> </span><span class="se">\ </span><span class="w">        </span><span class="c1"># 开启原生 FP8 算引擎</span>
+<span class="w">  </span>--kv-cache-dtype<span class="w"> </span>fp8<span class="w"> </span><span class="se">\ </span><span class="w">      </span><span class="c1"># KV Cache 也用 FP8，进一步做大 Batch</span>
+<span class="w">  </span>--max-num-seqs<span class="w"> </span><span class="m">1024</span>
+</code></pre></div>
+
+<hr />
+<h2 id="78">7.8 关键参数微调表</h2>
+<p>针对 MoE，以下参数对吞吐影响最敏感：</p>
+<p>| 参数 | 默认值 | 吞吐优先建议 | 原因 |</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">参数</th>
+<th style="text-align: left;">默认值</th>
+<th style="text-align: left;">吞吐优先建议</th>
+<th style="text-align: left;">原因</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>max_num_seqs</code></td>
+<td style="text-align: left;">256</td>
+<td style="text-align: left;"><strong>512 ~ 1024+</strong></td>
+<td style="text-align: left;">强制凑出大 Batch，解决 MoE 专家负载不均问题。</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>moe_gate_mode</code></td>
+<td style="text-align: left;">auto</td>
+<td style="text-align: left;"><strong>top_k</strong> (如支持)</td>
+<td style="text-align: left;">某些 fuse 模式可能不稳定，显式指定有时更稳。</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>gpu_memory_utilization</code></td>
+<td style="text-align: left;">0.90</td>
+<td style="text-align: left;"><strong>0.85</strong> (MoE专用)</td>
+<td style="text-align: left;"><strong>Gotcha!</strong> MoE 的激活显存波动比 Dense 大，留多点余量防止 OOM 导致的服务重启。</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>quantization</code></td>
+<td style="text-align: left;">None</td>
+<td style="text-align: left;"><strong>fp8 / awq</strong></td>
+<td style="text-align: left;">显存容量是 MoE 的第一生产力。</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>disable_custom_all_reduce</code></td>
+<td style="text-align: left;">False</td>
+<td style="text-align: left;"><strong>False</strong></td>
+<td style="text-align: left;">必须开启 vLLM 的定制通信内核，MoE 对通信极敏感。</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="79">7.9 本章小结</h2>
+<ol>
+<li><strong>通信即生死</strong>：在 MoE 吞吐战役中，你的敌人不是 FLOPs，而是 <strong>Interconnect（互连）</strong>。</li>
+<li><strong>不要跨机 Shuffle</strong>：严禁在 IB/RoCE 网络上跑 EP（Expert Parallel）。必须用 PP（Pipeline Parallel）跨越物理节点。</li>
+<li><strong>小 MoE 当小模型跑</strong>：Qwen3-30B 这种，通过量化压进单卡跑 Data Parallel，是吞吐的终极答案。</li>
+<li><strong>B200 是 MoE 神器</strong>：原生的 FP8 计算 + 巨大的显存 + NVLink 5.0，使得 DeepSeek 671B 可以在单机内实现类似 Dense 模型的吞吐体验。</li>
+</ol>
+<hr />
+<h2 id="710">7.10 练习题</h2>
+<h3 id="_1">基础题</h3>
+<ol>
+<li><strong>显存瓶颈计算</strong>
+Qwen3-30B-A3B，权重 FP16 (60GB)。A100-80G。
+你希望跑 batch size = 100，平均长度 4096 的请求。假设 KV Cache 也是 FP16，不开启 GQA（简化计算，双向 2 byte）。
+KV Cache 总量 ≈ $2 \times 2 \text{ (layers)} \times 4096 \text{ (len)} \times 100 \text{ (batch)} \times \dots$ (简化为：每 token 占用 1MB 显存)。
+请估算你需要多少显存？60GB 权重还剩多少？能否跑起来？</li>
+</ol>
+<details>
+<summary>点击展开答案提示</summary>
+<p><b>Hint:</b>
+100 (seqs) * 4096 (len) = 409,600 tokens.
+如果每 token 1MB KV，则需要 400GB 显存。
+显卡只剩 20GB。
+<b>结论：</b> 严重 OOM。必须使用 PagedAttention 的 Swap 机制（导致极慢）或 <b>量化权重 + 量化 KV (FP8)</b>。</p>
+</details>
+<ol start="2">
+<li><strong>拓扑陷阱</strong>
+你配置了 DeepSeek 671B 在两台 A100 机器上。你使用了 <code>TP=1, EP=16</code> (共 16 卡，每卡一个专家)。
+请描述数据流会发生什么？为什么 <code>nvidia-smi</code> 显示 GPU 利用率只有 20%？</li>
+</ol>
+<details>
+<summary>点击展开答案提示</summary>
+<p><b>Hint:</b>
+EP=16 意味着 All-to-All 通信涉及所有 16 张卡。
+Token 需要在两台机器之间通过 IB 网络互飞。
+计算时间很短，大部分时间都在等 IB 网络传输数据。
+流水线被网络延迟阻塞，导致 GPU 空转。</p>
+</details>
+<h3 id="_2">挑战题</h3>
+<ol start="3">
+<li><strong>吞吐与延迟的博弈</strong>
+在 MoE 中，vLLM 的 <code>scheduler_delay_factor</code> (假设有此参数或类似机制) 允许调度器等待一小段时间以凑齐更多的 request。
+在 Dense 模型中，我们通常设为 0 以减少 latency。
+在 MoE 中，稍微增加等待时间（例如 10ms）可能会如何影响 <strong>整体 Throughput (tokens/s)</strong>？请结合“专家负载均衡”作答。</li>
+</ol>
+<details>
+<summary>点击展开答案提示</summary>
+<p><b>Hint:</b>
+增加等待时间 -&gt; 凑出的 Batch 更大 -&gt; 包含的 Token 种类更丰富 -&gt; 击中不同专家的概率分布更接近均匀 -&gt; 减少了“单专家过载，其他专家围观”的现象 -&gt; <b>提升整体 Throughput</b>。
+这是典型的“用 Latency 换 Throughput”策略。</p>
+</details>
+<hr />
+<h2 id="711-gotchas">7.11 常见陷阱与错误 (Gotchas)</h2>
+<h3 id="1-moe-prefill-oom">1. MoE 的 Prefill OOM 更加猛烈</h3>
+<ul>
+<li><strong>现象</strong>：同样的 Context Length，Dense 模型能跑，MoE 却 OOM。</li>
+<li><strong>原因</strong>：MoE 的前馈网络（FFN）虽然激活参数少，但<strong>中间 Logits（路由得分）</strong> 和 <strong>Dispatch 缓冲区</strong> 需要额外的显存。</li>
+<li><strong>Rule</strong>：给 MoE 预留的 <code>gpu_memory_utilization</code> 要比 Dense 低 0.05。</li>
+</ul>
+<h3 id="2-cpu">2. 忽视了 CPU 瓶颈</h3>
+<ul>
+<li><strong>现象</strong>：H100/B200 上跑小 MoE，GPU 没吃满，CPU 占用率 100%。</li>
+<li><strong>原因</strong>：vLLM 的某些 MoE 路由逻辑（如果不走 fused kernel）或者 Tokenizer 处理在极高吞吐下（例如 5000 tokens/s/gpu）会吃光 CPU 单核性能。</li>
+<li><strong>对策</strong>：检查 NUMA 绑定，确保 vLLM 进程独占物理核；尽量使用 C++ 实现的 Tokenizer。</li>
+</ul>
+<h3 id="3-auto">3. "Auto" 并行策略的坑</h3>
+<ul>
+<li><strong>现象</strong>：vLLM 默认策略可能是 TP 优先。在多机环境下，如果不显式指定 <code>pipeline-parallel-size</code>，vLLM 可能会尝试跨机 TP，导致速度慢如蜗牛。</li>
+<li><strong>对策</strong>：永远显式指定 <code>-tp</code> 和 <code>-pp</code>，不要相信 Auto。</li>
+</ul>
+            </article>
+            
+            <nav class="page-nav"><a href="chapter6.html" class="nav-link prev">← 第 6 章：130B Dense 极致吞吐：多卡并行、通信压制与显存预算</a><a href="chapter8.html" class="nav-link next">第 8 章：基准、监控、排障与成本：让吞吐长期稳定在“顶格” →</a></nav>
+        </main>
+    </div>
+</body>
+</html>
