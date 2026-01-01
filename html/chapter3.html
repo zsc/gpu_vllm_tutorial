@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <base href="./">
+    <title>第 3 章：vLLM 吞吐核心：调度、KV 管理与关键路径</title>
+    <link rel="stylesheet" href="assets/style.css">
+    <link rel="stylesheet" href="assets/highlight.css">
+    <script src="assets/script.js" defer></script>
+    <script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+    <script>
+        window.MathJax = {
+            tex: {
+                inlineMath: [['$', '$']],
+                displayMath: [['$$', '$$']],
+                processEscapes: false,
+                packages: {'[+]': ['noerrors', 'ams']}
+            },
+            options: {
+                ignoreHtmlClass: 'tex2jax_ignore',
+                processHtmlClass: 'tex2jax_process'
+            },
+            loader: {
+                load: ['[tex]/noerrors', '[tex]/ams']
+            }
+        };
+    </script>
+</head>
+<body>
+    <div class="container">
+        <nav id="sidebar" class="sidebar">
+            <div class="sidebar-header">
+                <h3>目录</h3>
+                <button id="sidebar-toggle" class="sidebar-toggle">
+                    <span></span>
+                    <span></span>
+                    <span></span>
+                </button>
+            </div>
+            <div class="sidebar-search">
+                <input type="text" id="sidebar-search-input" placeholder="搜索..." autocomplete="off">
+            </div>
+            <div id="tree-container">
+                <ul class="nav-list"><li class=""><a href="index.html">NVIDIA A100/B200 上基于 vLLM 的 Transformer LLM 极致吞吐优化教程（只看 Throughput）</a></li><li class=""><a href="chapter1.html">第 1 章：目标、指标与评测基线（吞吐优先方法论）</a></li><li class=""><a href="chapter2.html">第 2 章：A100 vs B200 的吞吐敏感点：硬件、拓扑与系统调校</a></li><li class="active"><a href="chapter3.html">第 3 章：vLLM 吞吐核心：调度、KV 管理与关键路径</a></li><li class=""><a href="chapter4.html">第 4 章：通用吞吐优化总览：从“能跑”到“吃满”再到“可扩展”</a></li><li class=""><a href="CLAUDE.html">Untitled</a></li></ul>
+            </div>
+        </nav>
+        
+        <main class="content">
+            <article>
+                <h1 id="3-vllm-kv">第 3 章：vLLM 吞吐核心：调度、KV 管理与关键路径</h1>
+<h2 id="31">3.1 开篇：从“推理引擎”到“显存操作系统”</h2>
+<p>在追求极致吞吐（Throughput）的视角下，vLLM 不仅仅是一个运行 PyTorch 模型的脚本，它更像是一个<strong>异构操作系统</strong>。</p>
+<ul>
+<li><strong>CPU</strong> 是调度器（Kernel Launcher）。</li>
+<li><strong>GPU HBM</strong> 是内存资源（Page Pool）。</li>
+<li><strong>GPU Tensor Cores</strong> 是执行单元。</li>
+<li><strong>Inference Request</strong> 是待调度的进程。</li>
+</ul>
+<p><strong>本章的核心冲突</strong>：
+A100/B200 的算力（FLOPS）极其庞大，但显存带宽（Bandwidth）和容量相对稀缺。vLLM 的一切调度策略——PagedAttention、Continuous Batching、Chunked Prefill——本质上都是为了<strong>掩盖 IO 延</strong>，确保 Tensor Cores 在每一纳秒都有矩阵可算。</p>
+<p>如果你不理解本章的调度预算（Budgeting）逻辑，你的调参将永远在“OOM”和“GPU 空转”这两个极端之间震荡。</p>
+<hr />
+<h2 id="32">3.2 吞吐的物理限制：算力与带宽的博弈</h2>
+<h3 id="321-arithmetic-intensity">3.2.1 算术强度（Arithmetic Intensity）视角</h3>
+<p>为了优化吞吐，必须区分 LLM 推理的两个阶段，因为它们的瓶颈完全相反：</p>
+<h4 id="a-prefill-prompt">A. Prefill 阶段（Prompt 处理）</h4>
+<ul>
+<li><strong>操作</strong>：矩阵乘矩阵（GEMM）。输入是 <code>[Batch, Seq_Len, Hidden]</code>。</li>
+<li><strong>特征</strong>：<strong>Compute-Bound（算力受限）</strong>。<ul>
+<li>算术强度高，数据搬进 GPU 后会被反复重用。</li>
+<li><strong>A100/B200 表现</strong>：Tensor Core 容易吃满。此时吞吐量取决于你能不能尽快把计算指令发给 GPU。</li>
+<li><strong>优化目标</strong>：减少 Kernel 启动开销，尽快算完。</li>
+</ul>
+</li>
+</ul>
+<h4 id="b-decode-token">B. Decode 阶段（Token 生成）</h4>
+<ul>
+<li><strong>操作</strong>：矩阵乘向量（GEMV）。输入是 <code>[Batch, 1, Hidden]</code>。</li>
+<li><strong>特征</strong>：<strong>Memory-Bound（带宽受限）</strong>。<ul>
+<li>算术强度极低。每次为了算 1 个 Token，需要把庞大的权重（Weights）和历史 KV Cache 从 HBM 搬到芯片上，算一下，然后扔掉。</li>
+<li><strong>A100/B200 表现</strong>：Tensor Core 大部分时间在等数据（Memory Stall）。</li>
+<li><strong>优化目标</strong>：<strong>通过增加 Batch Size 强行提升算术强度</strong>。一次读取权重，计算 200 个请求的 Token，比计算 1 个请求划算 200 倍。</li>
+</ul>
+</li>
+</ul>
+<blockquote>
+<p><strong>Rule of Thumb 3.1（吞吐第一定律）</strong>:
+在 Decode 阶段，<strong>Batch Size 就是吞吐</strong>。直到显存耗尽或计算单元饱和之前，Batch Size 越大，总吞吐（tokens/s）越高。</p>
+</blockquote>
+<hr />
+<h2 id="33-pagedattention">3.3 显存管理：PagedAttention 的深层逻辑</h2>
+<p>传统的 LLM 推理要求 KV Cache 在显存中物理连续，这导致了两个致命的吞吐杀手：</p>
+<ol>
+<li><strong>预留浪费</strong>：必须按 <code>max_model_len</code> 预留显存，即使请求只有 100 token。</li>
+<li><strong>碎片化</strong>：显存里有空隙，但塞不进新的长请求。</li>
+</ol>
+<h3 id="331">3.3.1 虚拟内存机制</h3>
+<p>vLLM 引入了操作系统的分页思想：</p>
+<ul>
+<li><strong>Logical KV Block</strong>：请求视角下的连续 Token 块（如 Index 0-15）。</li>
+<li><strong>Physical KV Block</strong>：显存中散落在任意位置的存储单元。</li>
+<li><strong>Block Table</strong>：记录逻辑块到物理块的映射。</li>
+</ul>
+<p><strong>ASCII 图解：KV Block 映射与吞吐的关系</strong></p>
+<div class="codehilite"><pre><span></span><code>[显存池 (HBM)] - 总共 10 个 Block
+| B1 | B2 | B3 | B4 | B5 | B6 | B7 | B8 | B9 | B10 |
+
+[Request A] (需要 3 Block): 映射 -&gt; [B1, B5, B9]
+[Request B] (需要 2 Block): 映射 -&gt; [B2, B7]
+[Request C] (需要 4 Block): 映射 -&gt; [B3, B4, B8, B10]
+
+剩余: Block B6 (Free) -&gt; 可以立即服务一个短请求 Request D
+</code></pre></div>
+
+<h3 id="332-block-size">3.3.2 块大小（Block Size）的抉择</h3>
+<p><code>--block-size</code>（默认 16）是一个微妙的参数：</p>
+<ul>
+<li><strong>太小（如 4）</strong>：<ul>
+<li>碎片率极低（最后一个块浪费少）。</li>
+<li>但在 GPU 内核中寻址开销变大（指针跳跃多），且 Block Table 变大占用显存。</li>
+</ul>
+</li>
+<li><strong>太大（如 64/128）</strong>：<ul>
+<li>寻址率高，Kernel 跑得快。</li>
+<li><strong>尾部碎片（Internal Fragmentation）严重</strong>。如果有 1000 个请求，每个请求最后一个 Block 平均浪费 <code>BlockSize / 2</code>。</li>
+<li>Example: <code>Block=128</code>, 1000 个请求 -&gt; 浪费 <code>1000 * 64 tokens</code> 的显存。对于 130B 模型，这可能意味着少跑好几个并发。</li>
+</ul>
+</li>
+</ul>
+<blockquote>
+<p><strong>推荐配置</strong>：
+在 A100/B200 上，<code>block-size=16</code> 或 <code>32</code> 通常是吞吐的最佳平衡点。不要轻易改成 128，除非你的所有请求长度都正好是 128 的倍数。</p>
+</blockquote>
+<hr />
+<h2 id="34-continuous-batching-orca">3.4 调度循环：Continuous Batching (Orca 模式)</h2>
+<p>为了不让 GPU 停下来，vLLM 摒弃了“整批进、整批出”的模式，采用<strong>迭代级调度（Iteration-level Scheduling）</strong>。</p>
+<h3 id="341">3.4.1 调度器的生命周期</h3>
+<p>每一轮 <code>step()</code>，调度器都要做三件事：</p>
+<ol>
+<li><strong>收割（Reap）</strong>：检查哪些请求生成了 EOS（结束符），释放它们的物理 Block。</li>
+<li><strong>调度（Schedule）</strong>：<ul>
+<li><strong>Running 队列</strong>：继续给还没跑完的请求分配一个 Token 的计算槽位。</li>
+<li><strong>Waiting 队列</strong>：如果当前 Batch 的 Token 数没超标，且显存还有空闲 Block，从队列头拉取新请求（Prefill）加入当前 Batch。</li>
+<li><strong>Swapped 队列</strong>：如果显存不够了，把优先级低的请求 KV 搬到 CPU 内存（Swap out，极损吞吐，应避免）。</li>
+</ul>
+</li>
+<li><strong>执行（Execute）</strong>：下发 Kernel。</li>
+</ol>
+<h3 id="342">3.4.2 吞吐的关键：填缝</h3>
+<p>Continuous Batching 的魔力在于<strong>Prefill 和 Decode 的混合</strong>。</p>
+<p><strong>ASCII 图解：稳态下的混合 Batch</strong></p>
+<div class="codehilite"><pre><span></span><code>Iteration N 的组成:
+-----------------------------------------------------------
+| Decode Req 1 (Gen Token #50) | -&gt; 占用 1 个槽位
+| Decode Req 2 (Gen Token #99) | -&gt; 占用 1 个槽位
+| ...                          |
+| Decode Req 100               | -&gt; 占用 1 个槽位
+| Prefill Req 101 (New!)       | -&gt; 占用 500 个槽位 (Prompt)
+-----------------------------------------------------------
+Total Tokens: 100 (Decode) + 500 (Prefill) = 600 Tokens
+</code></pre></div>
+
+<p>这混合模式保证了：</p>
+<ol>
+<li>显存利用率始终处于高位（Decode 撑大 Batch）。</li>
+<li>计算单元利用率有 Prefill 来填充（因为 Decode 计算密度低，混入一个 Prefill 可以让 Tensor Core 忙起来）。</li>
+</ol>
+<hr />
+<h2 id="35-a100b200">3.5 预算模型：A100/B200 的油门控制</h2>
+<p>调度器如何决定“这一轮能不能再塞一个请求”？它依赖严格的预算模型。</p>
+<h3 id="351">3.5.1 三大硬约束</h3>
+<p>你必须根据硬件调整这三个参数：</p>
+<ol>
+<li>
+<p><strong><code>--max-num-seqs</code> (Max Batch Size)</strong></p>
+<ul>
+<li><strong>定义</strong>：一轮中最多处理多少个 Sequence。</li>
+<li><strong>限制源</strong>：KV Cache 的物理容量。</li>
+<li><strong>吞吐影响</strong>：这是 Decode 吞吐的上限。</li>
+<li><strong>B200 策略</strong>：B200 显存大，这个值要开得非常大（如 512, 1024）。</li>
+</ul>
+</li>
+<li>
+<p><strong><code>--max-num-batched-tokens</code></strong></p>
+<ul>
+<li><strong>定义</strong>：一轮中所有请求的 Input + Output Token 总和的最大值。</li>
+<li><strong>限制源</strong>：GPU 的计算能力或显存带宽。</li>
+<li><strong>吞吐影响</strong>：<ul>
+<li>设太小：A100 跑不满，浪费算力。</li>
+<li>设太大：导致单次迭代耗时过长（Latency 激增），甚至 OOM（中间激活值显存爆炸）。</li>
+</ul>
+</li>
+<li><strong>经验值</strong>：A100 上通常设为 <code>4096</code> 或 <code>8192</code>。B200 可以尝试更高。</li>
+</ul>
+</li>
+<li>
+<p><strong><code>--max-model-len</code></strong></p>
+<ul>
+<li><strong>限制源</strong>：位置编码（RoPE）上限或显存。</li>
+<li><strong>吞吐影响</strong>：直接决定了 KV Cache 预留（block table 映射表大小）的上限。<strong>设得越小，能跑的并发越高</strong>。不要设为默认的 32k，除非你真的需要。</li>
+</ul>
+</li>
+</ol>
+<h3 id="352-chunked-prefill">3.5.2 Chunked Prefill：打破“排头兵阻塞”</h3>
+<p>如果来了一个 4096 长度的 Prompt，且 <code>max_num_batched_tokens=2048</code>，怎么办？</p>
+<ul>
+<li><strong>不开启 Chunked Prefill</strong>：调度器必须暂停所有 Decode 任务，强行扩充预算，或者等待（如果是 strict mode）。这会导致 Decode 任务出现巨大的延迟抖动。</li>
+<li><strong>开启 Chunked Prefill (<code>--enable-chunked-prefill</code>)</strong>：<ul>
+<li>将 4096 的 Prompt 切成 2 个 2048 的块。</li>
+<li>第一轮：算 Prompt [0:2048]。</li>
+<li>第二轮：算 Prompt [2048:4096]。</li>
+<li><strong>吞吐收益</strong>：虽然单个 Prompt 变慢了，但它允许<strong>Decode 任务在每轮迭代中继续运行</strong>（只要还有剩余 Token 预算）。这对于维持<strong>稳态吞吐</strong>至关重要。</li>
+</ul>
+</li>
+</ul>
+<hr />
+<h2 id="36-prefix-caching-cuda-graph">3.6 高级特性：Prefix Caching 与 CUDA Graph</h2>
+<h3 id="361-automatic-prefix-caching-apc">3.6.1 Automatic Prefix Caching (APC)</h3>
+<p>对于含有长 System Prompt 或 Few-shot examples 的场景：</p>
+<ul>
+<li>vLLM 维护一个全局的 Block Hash 表。</li>
+<li>当新请求进来，发现 Prompt 前 500 个 token 的 Hash 与已存在的 Block 匹配，直接指向该物理 Block，引用计数 +1。</li>
+<li><strong>吞吐暴增</strong>：这 500 个 token <strong>不需要计算 Prefill，也不占用新的 KV 显存</strong>。</li>
+<li><strong>代价</strong>：少量 CPU Hash 计算开销。对于 30B+ 模型，这几乎总是划算的。</li>
+</ul>
+<h3 id="362-cuda-graph-cpu">3.6.2 CUDA Graph：拯救 CPU 瓶颈</h3>
+<p>在 Batch Size 较小或模型较小（如 3B）时，GPU 执行一次迭代可能只需 2ms，但 Python 循环发射 Kernel 需要 5ms。</p>
+<ul>
+<li><strong>CUDA Graph</strong>：vLLM 预先录制好不同 Batch Size 形状的 Kernel 启动序列（Graph）。</li>
+<li><strong>运行时</strong>：CPU 只需发一个指令“Replay Graph ID #5”，GPU 自动跑完一串 Kernel。</li>
+<li><strong>约束</strong>：CUDA Graph 要求输入 Tensor 形状固定。vLLM 通过 padding 到特定的 buckets 来解决这个问题。</li>
+<li><strong>吞吐影响</strong>：对于 3B 模型是<strong>救命稻草</strong>；对于 671B MoE，作用较小（因为 GPU 计算时间远超 CPU 调度时间）。</li>
+</ul>
+<hr />
+<h2 id="37-tp-pp">3.7 多卡执行模型：TP 与 PP 的调度影响</h2>
+<p>当模型分布在多张 A100/B200 上时：</p>
+<ol>
+<li><strong>Tensor Parallel (TP)</strong>：<ul>
+<li>每一层都要通信（All-Reduce）。</li>
+<li><strong>调度视角</strong>：所有卡必须<strong>完全同步</strong>。如果卡 0 决定跑 Batch A，卡 1 也必须跑 Batch A。</li>
+<li><strong>吞吐瓶颈</strong>：受限于<strong>最慢的那张卡</strong>和 PCIe/NVLink 延迟。</li>
+</ul>
+</li>
+<li><strong>Pipeline Parallel (PP)</strong>：<ul>
+<li>层被切分，卡 0 跑第一层，卡 1 跑最后一层。</li>
+<li><strong>调度视角</strong>：容易出现“气泡（Bubble）”。vLLM 对 PP 的支持不如 TP 成熟，通常在纯吞吐场景下，<strong>优先使用 TP 直到 NVLink 上限</strong>，再考虑 PP。</li>
+</ul>
+</li>
+</ol>
+<hr />
+<h2 id="38">3.8 本章小结</h2>
+<ol>
+<li><strong>显存即吞吐</strong>：PagedAttention 将显存碎片化降至最低，直接转化为更大的 Max Batch Size。</li>
+<li><strong>填满时间片</strong>：Continuous Batching + Chunked Prefill 的目标是让 Tensor Core 在每一毫秒都处于满载状态，没有“等待数据”或“等待其他请求结束”的空隙。</li>
+<li><strong>预算至关重要</strong>：<code>max_num_batched_tokens</code> 是调节 A100/B200 负载的核心旋钮。</li>
+<li><strong>混合负载</strong>：最佳的吞吐通常出现在“长 Prefill + 大量短 Decode”混合运行的时刻。</li>
+</ol>
+<hr />
+<h2 id="39">3.9 练习题</h2>
+<h3 id="_1">基础题</h3>
+<p><strong>Q1: Token 预算计算</strong>
+假设 <code>max_num_batched_tokens = 4096</code>。当前队列中有 100 个正在 Decode 的请求（每个请求产生 1 个 token）。
+此时进来一个新请求，Prompt 长度为 5000。
+如果<strong>开启</strong>了 Chunked Prefill，本轮迭代（Iteration）的成是怎样的？（忽略对齐/padding）</p>
+<details>
+<summary>点击展开提示与答案</summary>
+<p><strong>提示</strong>：Decode 优先还是 Prefill 优先？Token 总数不能超 4096。</p>
+<p><strong>答案</strong>：
+vLLM 的调度策略通常会优先保证正在运行的 Decode 任务（避免饥饿）。</p>
+<ol>
+<li>Decode 消耗：100 tokens。</li>
+<li>剩余预算：4096 - 100 = 3996 tokens。</li>
+<li>Prefill 填充：新请求的 Prompt 有 5000 tokens，本轮只能处理前 3996 tokens（作为 Chunk）。</li>
+<li><strong>本轮构成</strong>：100 个 Decode tokens + 3996 个 Prefill tokens。</li>
+</ol>
+</details>
+<p><strong>Q2: Block Size 权衡</strong>
+你的业务主要是处理代码补全，Prompt 长度通常在 100-200 之间，生成长度 50 左右。
+如果在 A100 上将 <code>block_size</code> 从 16 改为 256，会发生什么？</p>
+<details>
+<summary>点击展开提示与答案</summary>
+<p><strong>提示</strong>：计算一下每个请求的显存浪费比例。</p>
+<p><strong>答案</strong>：
+严重浪费显存，吞吐量下降。
+总长度约 150-250 tokens。
+如果 <code>block_size=256</code>：</p>
+<ul>
+<li>每个请求都需要分配 1 或 2 个 Block。</li>
+<li>大部分请求（如总长 150）分配 1 个 Block (256)，浪费 106 个 token 的显存。</li>
+<li>极端情况（如总长 260）分配 2 个 Block (512)，浪费 252 个 token 的显存。
+显存利用率极低，导致能并发的请求数（Batch Size）大幅减少。</li>
+</ul>
+</details>
+<p><strong>Q3: 130B 模型的显存占用</strong>
+Llama-3-130B (BF16) 模型权重本身约占 260GB。你有 4 张 A100-80G (总 320GB)。
+如果不做量化，留给 KV Cache 的空间大概有多少？这限制了什么？</p>
+<details>
+<summary>点击展开提示与答案</summary>
+<p><strong>提示</strong>：总显存 - 权重 - 激活缓冲(Workspace)。</p>
+<p><strong>答案</strong>：</p>
+<ol>
+<li>权重占用：~260GB。</li>
+<li>其他开销（CUDA context, workspace, 库）：约 10-20GB。</li>
+<li>剩余给 KV Cache：320 - 260 - 20 ≈ 40GB。</li>
+<li>限制：对于 130B 模型，KV Cache 非常大（层数多、维度大）。40GB 可能只能支撑很小的 Batch Size 或很短的 Context。这会成为吞吐的绝对瓶颈（显存容受限）。
+<em>这也是为什么大模型推理通常需要权重量化（W8A16）或 KV Cache 量化（FP8）。</em></li>
+</ol>
+</details>
+<h3 id="_2">挑战题</h3>
+<p><strong>Q4: 虚假的吞吐 (Effective Throughput)</strong>
+你正在测试 DeepSeek 671B MoE。你观察到 GPU 利用率 100%，vLLM 报告 throughput 为 2000 tokens/s。
+但是，你的请求大部分是 padding 很多的（例如为了对齐到 4096 长度）。
+这对“真实业务吞吐”意味着什么？vLLM 报告的 tokens/s 包含 padding 吗？</p>
+<details>
+<summary>点击展开提示与答案</summary>
+<p><strong>提示</strong>：vLLM 内部计算时是否计算 padding？</p>
+<p><strong>答案</strong>：</p>
+<ol>
+<li>vLLM 使用 PagedAttention，本质上是 <strong>No-Padding</strong> 的（变长序列处理）。它不会像传统 HF 那样计算大量的 padding tokens。</li>
+<li>如果你的 Input Prompt 本身人为加了 padding 字符（如 <code>&lt;pad&gt;</code>），vLLM 会把它们当做真实 token 处理并计算 attention。</li>
+<li><strong>结论</strong>：如果 padding 是你自己加在 Prompt 里的，这 2000 tokens/s 里包含了大量无用的计算。业务有效吞吐可能只有 500 tokens/s。
+<em>优化：去除 Prompt 中的人工 Padding，让 vLLM 处理变长序列。</em></li>
+</ol>
+</details>
+<p><strong>Q5: 调度器抖动 (Scheduling Jitter)</strong>
+在 8 卡 B200 运行 TP8 时，你发现每隔几秒种，所有 GPU 的利用率会突然掉到 0% 持续 10ms，然后恢复。日志显示此时正在处理大量请求完成（Request Finished）。
+可能的原因是什么？</p>
+<details>
+<summary>点击展开提示与答案</summary>
+<p><strong>提示</strong>：Python 垃圾回收 (GC) 或 CPU 上的后处理。</p>
+<p><strong>答案</strong>：
+可能是 <strong>Python GC</strong> 或 <strong>Tokenizer/Detokenizer</strong> 造成的 CPU 阻塞。
+当大量请求同时完成时，Python 进程需要做大量的 Detokenization（转回字符串）、对象销毁和状态更新。
+由于 Python 的 GIL（全局解释器锁），这会暂停主调度线程。导致 GPU 没收到新的 Kernel 指令，出现空转。
+<em>优化：将 Detokenizer 移出主进程，或使用异步结果处理。</em></p>
+</details>
+<p><strong>Q6: MoE 的 KV Cache 卸载 (Swap)</strong>
+DeepSeek 671B 显存极其紧张。如果 vLLM 频繁触发 "Swapping out KV cache to CPU"，对吞吐有什么影响？为什么这对 MoE 尤其致命？</p>
+<details>
+<summary>点击展开提示与答案</summary>
+<p><strong>提示</strong>：PCIe 带宽 vs NVLink 带宽。</p>
+<p><strong>答案</strong>：</p>
+<ol>
+<li><strong>影响</strong>：灾难性的。Swap 涉及 HBM &lt;-&gt; CPU RAM 的 PCIe 传输。PCIe Gen4/5 带宽（64-128GB/s）远低于 HBM 带宽（A100 2TB/s, B200 8TB/s）。</li>
+<li><strong>MoE 致命点</strong>：MoE 模型通常配合 Expert Parallel (EP) 或 Tensor Parallel (TP)。Swap 操作会阻塞所有卡（同步点）。只要有一张卡在 Swap，整个 8 卡或 16 卡集群的庞大算力全部停摆等待 PCIe 传输。
+<em>Rule: 在追求极致吞吐时，绝不允许发生 Swap。宁可拒绝请求 (OOM) 也不要 Swap。</em></li>
+</ol>
+</details>
+<hr />
+<h2 id="310-gotchas">3.10 常见陷阱与错误 (Gotchas)</h2>
+<h3 id="1-3b-cpu-overhead">1. 3B 模型死于 CPU Overhead</h3>
+<ul>
+<li><strong>现象</strong>：在 B200 上跑 Qwen-3B，Batch Size 很大，但 GPU 利用率很低，tokens/s 甚至不如 13B 模型。</li>
+<li><strong>原因</strong>：模型太小，计算太快。Python 调度器发射 Kernel 的速度赶不上 GPU 执行的速度。</li>
+<li><strong>调试</strong>：查看 <code>gpu_utilization</code> 监控。如果波动剧烈（锯齿状），说明是 CPU 瓶颈。</li>
+<li><strong>修复</strong>：必须启用 CUDA Graph (<code>--enforce-cuda-graph</code>)，并尽可能调大 <code>--max-num-seqs</code>。</li>
+</ul>
+<h3 id="2-max_model_len">2. 忽略了 <code>max_model_len</code> 的默认值</h3>
+<ul>
+<li><strong>现象</strong>：明明显存够，但能跑的并发数（Batch Size）上不去。</li>
+<li><strong>原因</strong>：vLLM 默认可能根据 <code>config.json</code> 将 <code>max_model_len</code> 设为 32k 甚至 128k。这导致 Block Manager 为每个请求的逻辑地址空间预留了过大的映射表（虽然物理块是按需的，但元数据有开销），或者受限于 RoPE 使得 vLLM 限制了 Slot 数量。</li>
+<li><strong>修复</strong>：显式设置 <code>--max-model-len</code> 为你业务实际需要的最大值（如 4096 或 8192）。</li>
+</ul>
+<h3 id="3-nccl">3. NCCL 通信阻塞调度</h3>
+<ul>
+<li><strong>现象</strong>：多机推理时，吞吐远低于单机线性扩展。</li>
+<li><strong>原因</strong>：vLLM 的调度器默认是同步的。如果网络（IB/RoCE）有抖动，NCCL 操作会卡住 Python 进程，导致调度器无法处理下一个 Token，整个流水线停滞。</li>
+<li><strong>注意</strong>：这不是 vLLM 参数能直接解决的，属于基础设施层，但在 vLLM 层面表现为“莫名其妙的卡顿”。</li>
+</ul>
+<h3 id="4-gpu_memory_utilization">4. 显存利用率 (<code>gpu_memory_utilization</code>) 设太满</h3>
+<ul>
+<li><strong>现象</strong>：设为 0.99 想榨干显存，结果跑一会就 OOM 或 crash。</li>
+<li><strong>原因</strong>：除了 KV Cache，PyTorch 运行时、NCCL 缓冲、激活值（Activation）都需要显存。特别是使用了 Chunked Prefill 或大 Batch Decode 时，<strong>激活值</strong>的显存占用是动态波动的。</li>
+<li><strong>建议</strong>：A100 上建议 0.90 - 0.95。B200 上显存极大，0.90 通常足够，留点 buffer 给峰值激活值保平安。</li>
+</ul>
+<h3 id="5-max_num_batched_tokens-moe">5. 误解 <code>max_num_batched_tokens</code> 对 MoE 的意义</h3>
+<ul>
+<li><strong>陷阱</strong>：MoE 模型参数量大（671B），但激活参数小（37B）。</li>
+<li><strong>错误操作</strong>：按照 671B Dense 模型的标准去置极小的 <code>max_num_batched_tokens</code>（如 2048），生怕 OOM。</li>
+<li><strong>后果</strong>：GPU 严重吃不饱。MoE 的计算/显存比完全不同。</li>
+<li><strong>正确</strong>：MoE 应该按照其<strong>激活参数量</strong>（Active Params）对应的 Dense 模型规模来设置 Token Budget。对于 DeepSeek 671B，你可以推得非常高（如 16k+，具体视 TP/EP 而定）。</li>
+</ul>
+            </article>
+            
+            <nav class="page-nav"><a href="chapter2.html" class="nav-link prev">← 第 2 章：A100 vs B200 的吞吐敏感点：硬件、拓扑与系统调校</a><a href="chapter4.html" class="nav-link next">第 4 章：通用吞吐优化总览：从“能跑”到“吃满”再到“可扩展” →</a></nav>
+        </main>
+    </div>
+</body>
+</html>
